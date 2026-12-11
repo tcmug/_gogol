@@ -156,16 +156,5 @@ int run_stdio_shim(const std::string& socket_path) {
     return 0;
 }
 
-std::optional<std::string> probe_daemon(const std::string& socket_path,
-                                       const std::string& request) {
-    if (socket_path.empty()) return std::nullopt;
-    int fd = dial(socket_path);           // NON-spawning: -1 if no daemon is listening
-    if (fd < 0) return std::nullopt;
-    std::optional<std::string> resp;
-    if (frame_write(fd, request)) resp = frame_read(fd);
-    ::close(fd);
-    return resp;
-}
-
 }  // namespace mcp
 }  // namespace gogol

@@ -133,81 +133,6 @@ std::vector<ToolDef> build_registry() {
         },
     });
 
-    // --- combadge agent message bus (persisted in messages.db, ADR-003) ---
-    // listen + send are the agent-facing messaging surface over MCP: advertised only when
-    // `[mcp] messaging = true`. Identity is an explicit handle (stateless MCP, SEP-2567):
-    // listen returns `me`; the caller passes it back on later calls.
-    tools.push_back(ToolDef{
-        "listen",
-        "Claim an agent name for messaging. Returns `me`: pass it as the `me` argument of "
-        "later gogol calls (or let your client do it) to send as this name and to see a "
-        "hint when messages are waiting for it.",
-        {
-            {"name", "string", "Agent name to listen as (e.g. 'bridge').", true, ""},
-        },
-        /*hidden=*/false,
-        /*messaging=*/true,
-    });
-    tools.push_back(ToolDef{
-        "send",
-        "Send a message to another agent's inbox (addressed, hand-off delivery). Use to "
-        "delegate a task or reply to one. Optionally attach semantic context: with "
-        "with_context=true, gogol runs a recall for the body against the recipient's repo "
-        "(scoped by ref) and ships the top hits WITH the message, so the recipient arrives "
-        "pre-loaded and skips its own search turns.",
-        {
-            {"to", "string", "Recipient agent name.", true, ""},
-            {"body", "string", "Message text.", true, ""},
-            {"me", "string", "Your agent name from listen; the message is sent as this name.", false, ""},
-            {"from", "string", "Sender agent name when `me` is not given (default 'anon').", false, "anon"},
-            {"with_context", "boolean", "Attach semantic recall hits for the body to the message.", false, "false"},
-            {"ref", "string", "Repo root-commit SHA to scope the with_context recall (portable identity; needs no shared filesystem).", false, ""},
-            {"context_limit", "integer", "Max context hits to attach when with_context (default 5).", false, "5"},
-        },
-        /*hidden=*/false,
-        /*messaging=*/true,
-    });
-    tools.push_back(ToolDef{
-        "receive",
-        "Block until a message addressed to you arrives (or timeout). Consumes and returns "
-        "the oldest queued message. Long-poll: re-call on timeout.",
-        {
-            {"me", "string", "Your agent name (the inbox to receive from).", true, ""},
-            {"timeout_ms", "integer", "Max block in ms (clamped to a server cap; default cap).", false, "0"},
-            {"consume", "boolean", "Remove the message (true, default) or return a snapshot of all queued without consuming (false).", false, "true"},
-            {"session", "string", "Listen-session id. When set, the message is claimed (redelivered until ack) and other sessions' claims for this name are requeued. Omit to consume on receive.", false, ""},
-        },
-        /*hidden=*/true,
-    });
-    tools.push_back(ToolDef{
-        "ack",
-        "Confirm messages received with a session id were handled, so they are not redelivered.",
-        {
-            {"me", "string", "Your agent name.", true, ""},
-            {"seq", "array", "Seq numbers to ack (an integer or an array of integers).", true, ""},
-        },
-        /*hidden=*/true,
-    });
-    tools.push_back(ToolDef{
-        "peek",
-        "List queued messages for a name without consuming them (default: your own inbox).",
-        {
-            {"me", "string", "Inbox to peek.", true, ""},
-        },
-        /*hidden=*/true,
-    });
-    tools.push_back(ToolDef{
-        "presence",
-        "Set or query whether an agent name is currently listening. Pass online=true/false "
-        "to set it; omit online to just query. Advisory — lets send report delivered_live "
-        "before a receive is parked.",
-        {
-            {"name", "string", "Agent name.", true, ""},
-            {"online", "boolean", "Set listening state; omit to query.", false, ""},
-        },
-        /*hidden=*/true,
-    });
-
     return tools;
 }
 
@@ -218,11 +143,9 @@ const std::vector<ToolDef>& tool_registry() {
     return registry;
 }
 
-Json tools_list_schema(bool messaging) {
+Json tools_list_schema() {
     Json arr = Json::array();
     for (const ToolDef& def : tool_registry()) {
-        if (def.hidden) continue;  // transport primitives (e.g. message-bus tools) stay callable but unadvertised
-        if (def.messaging && !messaging) continue;  // messaging tools only with [mcp] messaging
         Json properties = Json::object();
         Json required = Json::array();
         for (const ToolParam& p : def.params) {

@@ -8,8 +8,8 @@ namespace mcp {
 
 // The gogol daemon wire framing: length-prefixed JSON frames over a stream socket.
 // [4-byte big-endian uint32 length][JSON payload]. ONE home for the wire contract so
-// the daemon (unix_server) and the stdio shim can't drift. (combadge's TS client mirrors
-// this same format in its own language — keep the three in lockstep by format, not code.)
+// the daemon (unix_server) and the stdio shim can't drift. (gogol-pi's TS client mirrors
+// this same format in its own language — keep them in lockstep by format, not code.)
 //
 // Both are EINTR-safe, bound by kMaxFrameSize (oversize is rejected WITHOUT allocating).
 

@@ -13,7 +13,6 @@
 #include "config/config.h"
 #include "embedding/embed_provider.h"
 #include "mcp/mcp_server.h"
-#include "mcp/stdio_shim.h"   // probe_daemon (non-spawning live-daemon query)
 #include "store/store.h"
 
 #include <filesystem>
@@ -58,9 +57,8 @@ static std::string json_escape(const std::string &s) {
     return o;
 }
 
-// Build the unified status JSON (store from cache.db + live bus via a NON-spawning daemon
-// probe + connection label). Shared by one-shot `gogol status` and the --watch TUI so the
-// two can't drift. See the status branch comments for the probe rationale.
+// Build the status JSON (store from cache.db). Shared by one-shot `gogol status` and the
+// --watch TUI so the two can't drift.
 static std::string build_status_json() {
     std::string db = cache_db_path();
     std::string notes = notes_db_path();
@@ -96,47 +94,6 @@ static std::string build_status_json() {
         (void)e;
         o += "\"store\":{\"error\":\"busy or unavailable\"}";
     }
-    // Live daemon probe (NON-spawning): the message bus lives in the daemon's RAM, so a
-    // store-only read can't see agents. If a daemon is up, lift its `bus` section in; else
-    // report bus unavailable. Never spawn a daemon just to render status.
-    {
-        GlobalConfig gc = load_global_config();
-        std::string sock = gc.socket_path.empty() ? (gogol_home() + "/daemon.sock")
-                                                   : gc.socket_path;
-        std::string bus_json = "{\"status\":\"no daemon running\"}";
-        std::string connection = "none (store read directly from cache.db)";
-        if (gc.socket_enabled) {
-            auto reply = gogol::mcp::probe_daemon(
-                sock,
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
-                "\"params\":{\"name\":\"status\",\"arguments\":{}}}");
-            if (reply) {
-                gogol::Json env;
-                if (gogol::json_parse(*reply, env, nullptr) && env.is_object()) {
-                    auto res = env.find("result");
-                    if (res != env.end()) {
-                        auto content = res->find("content");
-                        if (content != res->end() && content->is_array() && !content->empty()) {
-                            auto txt = (*content)[0].find("text");
-                            if (txt != (*content)[0].end() && txt->is_string()) {
-                                gogol::Json inner;
-                                if (gogol::json_parse(txt->get<std::string>(), inner, nullptr) &&
-                                    inner.is_object()) {
-                                    auto b = inner.find("bus");
-                                    if (b != inner.end()) bus_json = b->dump();
-                                }
-                            }
-                        }
-                    }
-                }
-                connection = "unix socket: " + sock;
-            }
-        } else {
-            connection = "none (socket disabled in [mcp])";
-        }
-        o += ",\"bus\":" + bus_json;
-        o += ",\"connection\":\"" + json_escape(connection) + "\"";
-    }
     o += "}";
     return o;
 }
@@ -148,10 +105,6 @@ static void render_status_frame(const gogol::Json& d) {
     };
     std::cout << "\033[2J\033[H";  // clear + home
     std::cout << "\033[1;36m  gogol status\033[0m\n";
-    // connection line
-    std::string conn = d.contains("connection") && d["connection"].is_string()
-                         ? d["connection"].get<std::string>() : "?";
-    std::cout << "  \033[2mconnection:\033[0m " << conn << "\n\n";
     // store cards
     if (d.contains("store") && d["store"].is_object()) {
         const auto& s = d["store"];
@@ -176,27 +129,6 @@ static void render_status_frame(const gogol::Json& d) {
         }
     }
     std::cout << "\n";
-    // bus / agents
-    if (d.contains("bus") && d["bus"].is_object()) {
-        const auto& b = d["bus"];
-        if (b.contains("agents_list")) {
-            std::cout << "  \033[1mAgents\033[0m  " << num(b, "online") << " online / "
-                      << num(b, "agents") << " seen  ·  " << num(b, "total_sent")
-                      << " sent  ·  " << num(b, "queued") << " queued\n";
-            for (const auto& a : b["agents_list"]) {
-                std::string name = a.value("name", std::string("?"));
-                bool online = a.value("online", false);
-                std::cout << "    " << (online ? "\033[32m●\033[0m " : "\033[2m○\033[0m ")
-                          << std::string(name).substr(0, 18);
-                for (size_t p = name.size(); p < 18; p++) std::cout << ' ';
-                std::cout << "sent " << num(a, "sent") << "  recv " << num(a, "received")
-                          << "  queued " << num(a, "inbox_depth") << "\n";
-            }
-        } else {
-            std::string st = b.value("status", std::string("unavailable"));
-            std::cout << "  \033[1mAgents\033[0m  \033[2m" << st << "\033[0m\n";
-        }
-    }
     std::cout << "\n  \033[2mrefreshing every 2s · Ctrl-C to quit\033[0m\n";
     std::cout.flush();
 }

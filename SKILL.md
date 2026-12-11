@@ -67,11 +67,12 @@ git ops, running scripts, `ls`, `wc`. Reading a known file → `read`.
 ## Tool details
 
 **recall** — hybrid: 0.6·cosine + 0.4·bm25_norm, then call-graph expansion.
-Output: `score` (blend, for order), `cosine`/`max_cosine` (raw, for
-confidence), `low_confidence`, `via_edge` (true = reached via call graph,
-not text), `indexing`. **Trust `cosine`/`max_cosine`, not `score`** — but a
-low cosine can still be the right hit when scoped+type-filtered; verify from
-the snippet (e.g. a `# session YYYY-MM-DD` header) not the score.
+Output: `results` (each `id`, `score`, `type`, `path` relative to `repo`,
+`line`/`end_line`, `symbol`, `snippet`), `repo` (once, when all hits share
+it), `low_confidence`, `indexing`. Weak hits are already dropped (semantic
+below cosine 0.55, keyword-only below half the best keyword hit), so every
+hit is worth a look; verify from the snippet, not the score. `via_edge: true`
+= reached through the call graph, not the text.
 ```jsonc
 mcp__gogol__recall({ "text": "payment capture flow" })                          // all indexes
 mcp__gogol__recall({ "text": "auth token refresh", "scope": "web", "limit": 10 })// one repo
@@ -79,8 +80,8 @@ mcp__gogol__recall({ "text": "config", "type": "doc" })                         
 mcp__gogol__recall({ "text": "session", "type": "note" })                       // notes only
 ```
 
-**delve** — one call: full source + callers + callees + imports. Use when
-you know the function name.
+**delve** — one call: definition (path, lines, content) + caller and callee
+names + imports. Use when you know the function name.
 ```jsonc
 mcp__gogol__delve({ "symbol": "processOrder" })
 mcp__gogol__delve({ "symbol": "handleEvent", "scope": "backend" })

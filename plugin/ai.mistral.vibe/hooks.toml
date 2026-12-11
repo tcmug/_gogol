@@ -1,0 +1,10 @@
+# gogol plugin hooks. One stdlib-only script.
+# Vibe runs plugin hooks in the plugin directory with PLUGIN_ROOT / PLUGIN_DATA set.
+
+[[hooks]]
+name = "scope"
+type = "pre_tool"
+match = "re:(gogol|mcp_gogol)[._].*"
+command = "python3 \"$PLUGIN_ROOT/hooks/gogol_hooks.py\""
+timeout = 10
+description = "Scope gogol calls to the session's repo (cwd) when the model gave no scope."

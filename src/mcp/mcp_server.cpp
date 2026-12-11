@@ -35,7 +35,7 @@
 #include "mcp/unix_server.h"   // run_unix_socket_server
 #include "mcp/stdio_shim.h"    // run_stdio_shim
 #include "mcp/tool_registry.h"
-#include "mcp/message_bus.h"
+#include "mcp/mcp_slim.h"     // model-facing reply shaping (PRD 792a417)
 #include "store/store.h"
 
 namespace gogol {
@@ -214,7 +214,7 @@ ToolResult handle_store_query(const ToolArgs& a) {
     }
     if (!embedder) return ToolResult::fail("could not load embedder");
 
-    // MCP on-demand refresh (inline_refresh model): if `scope` is a git repo
+    // MCP on-demand refresh (common_dir inline_refresh model): if `scope` is a git repo
     // path, refresh its changed files INLINE with a ~5s budget so fresh edits show in
     // THIS response; if the budget is hit (unfinished work remains), finish the rest on
     // a DETACHED background thread so the call stays responsive. `indexing` in the
@@ -308,26 +308,17 @@ ToolResult handle_store_query(const ToolArgs& a) {
     
     // Add indexing status: true only when background refresh still running
     if (indexing) out["indexing"] = true;
-    
+
+    // Model-facing reply: only what answers the query (PRD 792a417). `full=true` keeps
+    // the complete shape for programmatic callers (the HTTP dashboard reads cosine/source).
+    if (!a.get_bool("full")) out = slim_recall(out);
     return ToolResult::ok(std::move(out));
 
 }
 
-// Forward decl: the message bus singleton is defined below, but status reads it.
-static MessageBus& message_bus();
-
-// `[mcp] messaging` (agent messaging over MCP). Read from config once per process, like
-// the rest of the daemon's config; set_messaging_override pins it (tests).
-static int g_messaging_override = -1;  // -1 = read config, 0/1 = pinned
-static bool messaging_enabled() {
-    if (g_messaging_override >= 0) return g_messaging_override == 1;
-    static const bool from_config = load_global_config().messaging;
-    return from_config;
-}
-
 ToolResult handle_store_stats(const ToolArgs&) {
     Json wrapped = Json::object();
-    // Store section: present only if the cache.db exists (bus stats work even cold).
+    // Store section: present only if the cache.db exists .
     std::string dbp = cache_db_path_mcp();
     std::error_code ec;
     if (std::filesystem::exists(dbp, ec) && !ec) {
@@ -363,169 +354,7 @@ ToolResult handle_store_stats(const ToolArgs&) {
         wrapped["store"] = std::move(out);
     }
 
-    // Bus section: combadge agent message bus observability (always present).
-    BusStats bs = message_bus().stats();
-    Json bus = Json::object();
-    bus["agents"] = bs.agents;
-    bus["online"] = bs.online;
-    bus["total_sent"] = bs.total_sent;
-    bus["queued"] = bs.queued;
-    Json agents = Json::array();
-    for (const auto& r : bs.rows) {
-        Json a = Json::object();
-        a["name"] = r.name;
-        a["online"] = r.online;
-        a["inbox_depth"] = r.inbox_depth;
-        a["sent"] = r.sent;
-        a["received"] = r.received;
-        a["last_seen"] = r.last_seen;
-        agents.push_back(std::move(a));
-    }
-    bus["agents_list"] = std::move(agents);
-    wrapped["bus"] = std::move(bus);
-
     return ToolResult::ok(std::move(wrapped));
-}
-
-// --- combadge agent message bus (shared across all serve threads) ---
-// Process-global: gogol serve is thread-per-connection, so a blocked `receive` parks
-// its own thread on the bus's per-name condvar. The daemon (cmd_serve) points the bus
-// at messages.db before first use so queued messages survive a restart (ADR-003).
-// Any other process (the in-process stdio fallback) gets a private in-memory bus: it
-// cannot share wakeups with the daemon, so sharing its file would only mislead.
-static std::string g_bus_db_path = ":memory:";
-
-static MessageBus& message_bus() {
-    static MessageBus& bus = []() -> MessageBus& {
-        try {
-            return *new MessageBus(g_bus_db_path);
-        } catch (const std::exception& e) {
-            fprintf(stderr, "gogol: cannot open message store %s (%s); bus is in-memory.\n",
-                    g_bus_db_path.c_str(), e.what());
-            return *new MessageBus();
-        }
-    }();
-    return bus;
-}
-
-static Json bus_msg_json(const BusMsg& m) {
-    Json j = Json::object();
-    j["seq"] = m.seq;
-    j["from"] = m.from;
-    j["body"] = m.body;
-    j["ts"] = m.ts;
-    return j;
-}
-
-ToolResult handle_msg_send(const ToolArgs& a) {
-    std::string to = a.get_str("to");
-    if (to.empty()) return ToolResult::fail("missing required parameter: to");
-    // `me` (the handle from listen) wins over `from`: a client that injects `me` decides
-    // who the sender is, whatever the model put in `from`.
-    std::string from = a.get_str("me");
-    if (from.empty()) from = a.get_str("from", "anon");
-    std::string body = a.get_str("body");
-
-    // Selling point: semantic-context-on-send. Attach recall hits for the body so the
-    // recipient arrives pre-loaded and skips its own search turns. Reuses the SAME
-    // recall path (handle_store_query) scoped by ref (portable, no shared fs needed).
-    Json context;
-    bool have_context = false;
-    if (a.get_bool("with_context")) {
-        long climit = a.has("context_limit") ? a.get_int("context_limit") : 5;
-        if (climit <= 0) climit = 5;
-        Json qargs = Json::object();
-        qargs["text"] = body;
-        qargs["limit"] = climit;
-        if (a.has("ref")) qargs["ref"] = a.get_str("ref");
-        ToolArgs qa{std::move(qargs)};
-        ToolResult qr = handle_store_query(qa);
-        if (!qr.is_error) { context = std::move(qr.content); have_context = true; }
-        // A failed recall (no store/embedder) must NOT block delivery — send anyway,
-        // just without context. The message is the point; context is a bonus.
-    }
-
-    SendOutcome s = message_bus().send(to, from, body);
-    Json out = Json::object();
-    out["seq"] = s.seq;
-    out["delivered_live"] = s.delivered_live;
-    out["queued_depth"] = s.queued_depth;
-    out["your_inbox"] = s.your_inbox;
-    if (have_context) out["context"] = std::move(context);
-    return ToolResult::ok(std::move(out));
-}
-
-// listen: claim an agent name for messaging over MCP. Stateless (SEP-2567 handle pattern):
-// nothing is stored per connection; the returned `me` is the handle the caller passes back.
-// Marks the name online so senders see delivered_live, and reports the current backlog.
-ToolResult handle_msg_listen(const ToolArgs& a) {
-    std::string name = a.get_str("name");
-    if (name.empty()) return ToolResult::fail("missing required parameter: name");
-    message_bus().set_online(name, true);
-    Json out = Json::object();
-    out["me"] = name;
-    out["unread"] = static_cast<long>(message_bus().peek(name).messages.size());
-    out["hint"] = "Pass me=\"" + name + "\" on later gogol calls to send as this name "
-                  "and to be told when messages are waiting.";
-    return ToolResult::ok(std::move(out));
-}
-
-ToolResult handle_msg_receive(const ToolArgs& a) {
-    std::string me = a.get_str("me");
-    if (me.empty()) return ToolResult::fail("missing required parameter: me");
-    long timeout_ms = a.has("timeout_ms") ? a.get_int("timeout_ms") : 0;
-    bool consume = a.has("consume") ? a.get_bool("consume") : true;
-    std::string session = a.get_str("session");
-    ReceiveOutcome r = message_bus().receive(me, timeout_ms, consume, 300000, session);
-    Json msgs = Json::array();
-    for (const BusMsg& m : r.messages) msgs.push_back(bus_msg_json(m));
-    Json out = Json::object();
-    out["messages"] = std::move(msgs);
-    out["timed_out"] = r.timed_out;
-    return ToolResult::ok(std::move(out));
-}
-
-// ack: confirm the listed seqs (claimed via a session receive) were handled, so they
-// are never redelivered. Unknown, foreign or already-acked seqs are ignored.
-ToolResult handle_msg_ack(const ToolArgs& a) {
-    std::string me = a.get_str("me");
-    if (me.empty()) return ToolResult::fail("missing required parameter: me");
-    std::vector<int64_t> seqs;
-    auto it = a.obj.find("seq");
-    if (it != a.obj.end()) {
-        if (it->is_number_integer()) seqs.push_back(it->get<int64_t>());
-        else if (it->is_array())
-            for (const auto& v : *it)
-                if (v.is_number_integer()) seqs.push_back(v.get<int64_t>());
-    }
-    if (seqs.empty()) return ToolResult::fail("missing required parameter: seq");
-    Json out = Json::object();
-    out["acked"] = message_bus().ack(me, seqs);
-    return ToolResult::ok(std::move(out));
-}
-
-ToolResult handle_msg_peek(const ToolArgs& a) {
-    std::string me = a.get_str("me");
-    if (me.empty()) return ToolResult::fail("missing required parameter: me");
-    ReceiveOutcome r = message_bus().peek(me);
-    Json msgs = Json::array();
-    for (const BusMsg& m : r.messages) msgs.push_back(bus_msg_json(m));
-    Json out = Json::object();
-    out["messages"] = std::move(msgs);
-    out["count"] = static_cast<long>(r.messages.size());
-    return ToolResult::ok(std::move(out));
-}
-
-// presence: set a name online/offline (when `online` is present), OR query it (when not).
-// Advisory — lets send() report delivered_live before a receive is parked.
-ToolResult handle_msg_presence(const ToolArgs& a) {
-    std::string name = a.get_str("name");
-    if (name.empty()) return ToolResult::fail("missing required parameter: name");
-    if (a.has("online")) message_bus().set_online(name, a.get_bool("online"));
-    Json out = Json::object();
-    out["name"] = name;
-    out["online"] = message_bus().is_online(name);
-    return ToolResult::ok(std::move(out));
 }
 
 ToolResult handle_store_read(const ToolArgs& a) {
@@ -597,6 +426,7 @@ ToolResult handle_store_links(const ToolArgs& a) {
     if (!kind.empty()) out["kind"] = kind;
     out["links"] = std::move(out_links);
     out["count"] = rows.size();
+    if (!a.get_bool("full")) out = slim_links(out, kind);
     return ToolResult::ok(std::move(out));
 }
 
@@ -617,6 +447,7 @@ ToolResult handle_store_metrics(const ToolArgs& a) {
     }
     Json out = Json::object();
     out["functions"] = std::move(arr); out["count"] = rows.size();
+    if (!a.get_bool("full")) out = slim_metrics(out);
     return ToolResult::ok(std::move(out));
 }
 
@@ -678,6 +509,7 @@ ToolResult handle_store_delve(const ToolArgs& a) {
     out["callers"] = to_json(callers);
     out["callees"] = to_json(callees);
     out["imports"] = to_json(imports);
+    if (!a.get_bool("full")) out = slim_delve(out);
     return ToolResult::ok(std::move(out));
 }
 
@@ -798,12 +630,6 @@ ToolResult tool_dispatch(const std::string& name, const ToolArgs& args) {
         // been removed from this file. Only the store_* handlers below remain.
         {"recall",         handle_store_query},   // search memory (hybrid)
         {"get",            handle_store_read},    // fetch one entry by id
-        {"listen",         handle_msg_listen},    // messaging over MCP: claim a name, get `me`
-        {"send",           handle_msg_send},      // combadge: send a message (opt. semantic context)
-        {"receive",        handle_msg_receive},   // combadge: block for a message (long-poll)
-        {"ack",            handle_msg_ack},       // combadge: confirm session-claimed messages
-        {"peek",           handle_msg_peek},      // combadge: list queued messages, no consume
-        {"presence",       handle_msg_presence},  // combadge: set/query a name's listening state
         {"delve",          handle_store_delve},   // deep-dive a symbol: def + callers/callees/imports
         {"links",          handle_store_links},   // unified graph: call|import|docref, in/out/both
         {"metrics",        handle_store_metrics}, // complexity ranking (quality signal)
@@ -864,30 +690,8 @@ Json handle_initialize(const Json& id) {
 
 Json handle_tools_list(const Json& id) {
     Json result = Json::object();
-    result["tools"] = tools_list_schema(messaging_enabled());
+    result["tools"] = tools_list_schema();
     return make_response(id, std::move(result));
-}
-
-// Messaging over MCP: when the caller passes `me` (the handle from listen), every tool
-// result also says how many messages wait for it, as a second text block the model sees.
-// Shown once per change (MessageBus::unread_hint). Not for the bus tools themselves,
-// which already report the inbox.
-void append_unread_hint(const std::string& tool, const ToolArgs& args, Json& result) {
-    if (!messaging_enabled()) return;
-    if (tool == "listen" || tool == "receive" || tool == "peek" || tool == "ack" ||
-        tool == "presence")
-        return;
-    const std::string me = args.get_str("me");
-    if (me.empty()) return;
-    auto hint = message_bus().unread_hint(me);
-    if (!hint) return;
-    std::string from;
-    for (const auto& f : hint->from) from += (from.empty() ? "" : ", ") + f;
-    Json block = Json::object();
-    block["type"] = "text";
-    block["text"] = "\xF0\x9F\x93\x9F " + std::to_string(hint->count) + " unread message" +
-                    (hint->count == 1 ? "" : "s") + " for " + me + " (from: " + from + ").";
-    result["content"].push_back(std::move(block));
 }
 
 Json handle_tools_call(const Json& id, const Json& params) {
@@ -915,33 +719,10 @@ Json handle_tools_call(const Json& id, const Json& params) {
     // ToolDef (catalog/schema) + one dispatch entry.
     ToolResult tr = tool_dispatch(name, args);
     Json result = wrap_tool_result(tr);
-    append_unread_hint(name, args, result);
     return make_response(id, std::move(result));
 }
 
 }  // namespace
-
-void set_bus_db_path(const std::string& path) { g_bus_db_path = path; }
-void set_messaging_override(int on) { g_messaging_override = on; }
-int requeue_bus_claims() { return message_bus().requeue_all_claims(); }
-
-void start_bus_sweeper() {
-    std::thread([]() {
-        for (;;) {
-            long now = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
-            try {
-                auto r = message_bus().sweep(now);
-                if (r.requeued || r.pruned)
-                    fprintf(stderr, "gogol daemon: bus sweep requeued %d, pruned %d\n",
-                            r.requeued, r.pruned);
-            } catch (const std::exception& e) {
-                fprintf(stderr, "gogol daemon: bus sweep failed: %s\n", e.what());
-            }
-            std::this_thread::sleep_for(std::chrono::hours(1));
-        }
-    }).detach();
-}
 
 // Process a single already-parsed JSON-RPC request object. `has_id` reports
 // whether the message carries an id (notifications have none → no response).
@@ -1164,14 +945,6 @@ int cmd_serve(const std::string& host, int port) {
     }
     if (want_http && host != "127.0.0.1" && host != "localhost")
         fprintf(stderr, "WARNING: binding %s exposes recall/notes with NO auth.\n", host.c_str());
-
-    // Persistent message bus: open messages.db now (under the singleton lock, so this
-    // process is its only writer) and requeue claims left by sessions of the previous
-    // daemon, which cannot ack anymore.
-    gogol::mcp::set_bus_db_path(messages_db_path());
-    int requeued = gogol::mcp::requeue_bus_claims();
-    if (requeued > 0) fprintf(stderr, "gogol daemon: requeued %d unacked message(s)\n", requeued);
-    gogol::mcp::start_bus_sweeper();  // now, then hourly
 
     // Arm idle-timeout (config idle_timeout_secs; 0 = never). The daemon self-exits when
     // no request has arrived for that long; the shim respawns it on the next request.

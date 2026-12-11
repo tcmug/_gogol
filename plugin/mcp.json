@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "gogol": {
+      "type": "stdio",
+      "command": "gogol",
+      "args": ["mcp"],
+      "cwd": "${PLUGIN_DATA}"
+    }
+  }
+}

@@ -83,17 +83,6 @@ struct ToolDef {
     std::string name;
     std::string description;
     std::vector<ToolParam> params;
-    // Hidden from tools/list (not advertised to the model) but still callable + validated
-    // by name. For transport primitives a client invokes directly but a general agent must
-    // NOT see — e.g. the combadge message-bus tools (receive/peek/send/presence): the
-    // combadge EXTENSION calls them by name over the wire, but advertising them to every
-    // gogol-connected agent makes models abuse `receive` (a 5-min blocking long-poll) and
-    // race the extension's own wait loop. Hidden keeps them working for combadge while
-    // invisible to code-search agents.
-    bool hidden = false;
-    // Advertised in tools/list only when `[mcp] messaging = true` (agent messaging over
-    // MCP). Ignored for hidden tools, which are never advertised.
-    bool messaging = false;
 };
 
 // The ONE catalog. Built once, returned by const reference.
@@ -106,8 +95,7 @@ const std::vector<ToolDef>& tool_registry();
 //     "inputSchema": { "type":"object",
 //                      "properties": { <param>: {"type","description"} },
 //                      "required": [ ...names of required params... ] } }
-// tools/list schema. messaging=true also advertises the messaging tools (listen, send).
-Json tools_list_schema(bool messaging = false);
+Json tools_list_schema();
 
 }  // namespace mcp
 }  // namespace gogol

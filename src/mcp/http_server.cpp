@@ -113,10 +113,6 @@ static const char* kStatusPageHtml() {
         <h2 style="margin-top:0;">Index status</h2>
         <div id="index-table-wrap"></div>
       </div>
-      <div class="panel" style="margin-bottom: 22px;">
-        <h2 style="margin-top:0;">Agents <span id="bus-summary" class="muted" style="font-size: 13px; font-weight: normal;"></span></h2>
-        <div id="bus-table-wrap"></div>
-      </div>
       <div class="panel">
         <h2 style="margin-top:0;">Browser recall</h2>
         <div class="toolbar">
@@ -291,41 +287,6 @@ static const char* kStatusPageHtml() {
       wrap.innerHTML = '<table><thead><tr><th>repo</th><th>entries</th><th>dirs</th></tr></thead><tbody>' + rows + '</tbody></table>';
     }
 
-    function fmtAgo(ts) {
-      if (!ts) return '—';
-      const s = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts));
-      if (s < 60) return s + 's ago';
-      if (s < 3600) return Math.floor(s / 60) + 'm ago';
-      if (s < 86400) return Math.floor(s / 3600) + 'h ago';
-      return Math.floor(s / 86400) + 'd ago';
-    }
-
-    function renderBus(bus) {
-      const summary = document.getElementById('bus-summary');
-      const wrap = document.getElementById('bus-table-wrap');
-      bus = bus || {};
-      const agents = bus.agents_list || [];
-      summary.textContent = '· ' + (bus.online || 0) + ' online / ' + (bus.agents || 0)
-        + ' seen · ' + fmtNumber(bus.total_sent || 0) + ' sent · ' + (bus.queued || 0) + ' queued';
-      if (!agents.length) {
-        wrap.innerHTML = '<div class="statusline">No agents have connected.</div>';
-        return;
-      }
-      const rows = agents.map(function(a) {
-        const dot = a.online
-          ? '<span class="badge" style="background:#1f6f3f;color:#d6ffe4;">online</span>'
-          : '<span class="muted">offline</span>';
-        const q = (a.inbox_depth || 0) > 0
-          ? '<strong>' + a.inbox_depth + '</strong>' : '0';
-        return '<tr><td>' + escapeHtml(a.name) + '</td><td>' + dot + '</td><td>'
-          + fmtNumber(a.sent || 0) + '</td><td>' + fmtNumber(a.received || 0) + '</td><td>'
-          + q + '</td><td class="muted">' + fmtAgo(a.last_seen) + '</td></tr>';
-      }).join('');
-      wrap.innerHTML = '<table><thead><tr><th>agent</th><th>status</th><th>sent</th>'
-        + '<th>received</th><th>queued</th><th>last seen</th></tr></thead><tbody>'
-        + rows + '</tbody></table>';
-    }
-
     function renderRecall(results) {
       const host = document.getElementById('recall-results');
       const hits = results && results.results ? results.results : [];
@@ -430,7 +391,6 @@ static const char* kStatusPageHtml() {
         const store = (data && data.store) ? data.store : {};
         renderCards(store);
         renderIndexTable(store.index_list || []);
-        renderBus((data && data.bus) ? data.bus : {});
       }).catch(function(err) {
         document.getElementById('cards').innerHTML = '<div class="card"><div class="label">status</div><div class="value warn">error</div></div>';
         document.getElementById('index-table-wrap').innerHTML = '<div class="statusline">Unable to load status: ' + String(err) + '</div>';
@@ -443,7 +403,7 @@ static const char* kStatusPageHtml() {
 
     // Live refresh: poll the dashboard data every few seconds, but only while the
     // dashboard is actually visible (not when drilled into a detail entry) and the tab
-    // is in the foreground — so the Agents/message stats update without a manual reload.
+    // is in the foreground — so the store stats update without a manual reload.
     var LIVE_MS = 3000;
     setInterval(function() {
       const onDetail = /^#\/(note|doc|code)\//.test(window.location.hash || '');
@@ -457,7 +417,7 @@ static const char* kStatusPageHtml() {
       const scope = document.getElementById('recall-scope').value.trim();
       const args = { text: q, limit: 10 };
       if (scope) args.scope = scope;
-      rpcCall('tools/call', { name: 'recall', arguments: args }).then(function(data) {
+      rpcCall('tools/call', { name: 'recall', arguments: Object.assign({ full: true }, args) }).then(function(data) {
         renderRecall(data || {});
       }).catch(function(err) {
         document.getElementById('recall-results').innerHTML = '<div class="statusline warn">Recall failed: ' + String(err) + '</div>';

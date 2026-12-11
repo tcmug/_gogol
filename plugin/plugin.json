@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "gogol",
+  "version": "0.1.0",
+  "description": "gogol semantic code search, call graph and notes (recall, delve, links, metrics, remember).",
+  "author": { "name": "tcmug" },
+  "license": "MIT",
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "gogol",
+      "toolNamespace": "gogol"
+    }
+  }
+}

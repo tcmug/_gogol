@@ -258,7 +258,7 @@ struct JsonOutput {
 // share the same common_dir so they share one index), and indexes the WHOLE
 // toplevel. Extensions come from default_index_extensions (the built-in set).
 //
-// Identity model: idx = common_dir (full path), display tag = repo_tag(idx).
+// common_dir identity model: idx = common_dir (full path), display tag = repo_tag(idx).
 static int handle_index(store::Store &store, const Args &args) {
     // The path to index: --content carries it (reused; it's the only free-form path
     // arg on the mem subcommand), else the current directory.
@@ -276,7 +276,7 @@ static int handle_index(store::Store &store, const Args &args) {
         std::cerr << "{\"error\":\"not inside a git repository\",\"path\":\"" << json_escape(dir) << "\"}\n";
         return 1;
     }
-    // Identity: use common_dir (the worktree-agnostic git identity) as idx.
+    // common_dir identity: use common_dir (the worktree-agnostic git identity) as idx.
     // Strip trailing .git - it's internal detail, not meaningful to users.
     std::string idx = gogol::strip_git_suffix(id->common_dir);
     if (idx.empty()) { std::cerr << "{\"error\":\"could not derive git identity\",\"toplevel\":\"" << json_escape(id->toplevel) << "\"}\n"; return 1; }

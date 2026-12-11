@@ -154,15 +154,6 @@ an overlay while the main checkout isn't). A repo seen at several checkouts list
 gogol status | jq '.store.index_list[] | {idx, dirs}'
 ```
 
-### Agent mailbox (in-RAM, loopback-only)
-`gogol serve` exposes three mailbox tools over the same HTTP MCP endpoint as the status page:
-
-- `send` — hand off a message to another agent's inbox with `to`, optional `from`, and `body`. It returns `your_inbox`: the sender's own unread count at send time.
-- `receive` — block until a message arrives for `me` (consume by default, wake instantly on send).
-- `peek` — inspect the current inbox without consuming the message.
-
-These mailboxes live only in the shared `gogol serve` process. They are intentionally ephemeral: a restart clears them. If an agent needs a message to survive a restart, it should record the durable fact in a `gogol remember` note and send a pointer/nudge instead. The mailbox glare rule is: if `send` returns `your_inbox > 0`, receive before you block — you already have mail waiting.
-
 ### `gogol mcp`
 Run as an MCP server over stdio (for AI agents like Claude, Cursor, etc.).
 
@@ -243,7 +234,7 @@ All text files are indexed for semantic search; the above get additional structu
 2. Add a [lazy.nvim](https://github.com/folke/lazy.nvim) spec (adjust `dir` to your checkout):
    ```lua
    {
-     dir = vim.fn.expand("~/src/gogol/nvim"),
+     dir = vim.fn.expand("~/tools/gogol/nvim"),
      name = "gogol.nvim",
      dependencies = { "folke/snacks.nvim" },
      cmd = "Gogol",

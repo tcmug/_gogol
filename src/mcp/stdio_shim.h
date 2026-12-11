@@ -19,13 +19,5 @@ namespace mcp {
 // nonzero (the caller may then fall back to in-process stdio).
 int run_stdio_shim(const std::string& socket_path);
 
-// NON-spawning probe: dial the daemon socket WITHOUT ever spawning one, send a single
-// framed JSON-RPC request, and return the raw response payload. std::nullopt means no
-// daemon is listening (socket absent / not accepting). Used by observability paths
-// (`gogol status`, a future TUI/webstatus) that want live daemon state IF a daemon is
-// already up, but must NOT boot a 375MB daemon just to glance. Caller parses the reply.
-std::optional<std::string> probe_daemon(const std::string& socket_path,
-                                        const std::string& request);
-
 }  // namespace mcp
 }  // namespace gogol

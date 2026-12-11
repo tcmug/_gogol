@@ -35,10 +35,6 @@ struct GlobalConfig {
     bool socket_enabled = false;   // [mcp] socket = on|off (default off)
     std::string socket_path;       // [mcp] socket_path = ... (default: gogol_home/daemon.sock)
     int idle_timeout_secs = 0;     // [mcp] idle_timeout_secs = N (0 = never idle-exit)
-
-    // Agent messaging over MCP (combadge bus): advertises `listen`/`send` in tools/list and
-    // adds an unread-count hint to results for callers that pass `me`. Off = invisible.
-    bool messaging = false;        // [mcp] messaging = true|false (default false)
 };
 
 GlobalConfig load_global_config();
@@ -52,7 +48,6 @@ std::string gogol_home();
 // Derived paths under gogol_home():
 std::string cache_db_path();  // gogol_home()/cache.db — derived/disposable store
 std::string notes_db_path();  // gogol_home()/notes.db — disposable-but-not-re-derivable notes
-std::string messages_db_path(); // gogol_home()/messages.db — combadge bus queue (ADR-003)
 std::string model_path();     // gogol_home()/model (symlink) unless GOGOL_MODEL overrides
 std::string config_file_path(); // gogol_home()/config — the INI file (GOGOL_HOME isolates it)
 

@@ -147,8 +147,18 @@ FileAdapter::scan(bool force,
     }
   }
 
-  for (auto &[rel_path, hash] : files) {
+  for (auto &[rel_path, stat] : files) {
     all_paths_.insert(rel_path);
+
+    // The chunker that will handle this file (first that supports the extension), and
+    // the file's identity hash: stat-hash with that chunker's version folded in, so a
+    // chunker change re-chunks the files it handles even when they are unchanged.
+    string ext = fs::path(rel_path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    IChunker *chunker = nullptr;
+    for (auto &c : chunkers_)
+      if (c->supports(ext)) { chunker = c.get(); break; }
+    const uint64_t hash = versioned_hash(stat, chunker ? chunker->version() : 1);
 
     // Skip unchanged files
     if (!force) {
@@ -164,16 +174,8 @@ FileAdapter::scan(bool force,
     if (content.empty())
       continue;
 
-    string ext = fs::path(rel_path).extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-
     vector<Chunk> chunks;
-    for (auto &chunker : chunkers_) {
-      if (chunker->supports(ext)) {
-        chunks = chunker->chunk(content, rel_path);
-        break;
-      }
-    }
+    if (chunker) chunks = chunker->chunk(content, rel_path);
 
     for (auto &c : chunks) {
       // Build context-enriched embed text

@@ -45,16 +45,6 @@ void start_idle_watcher(int timeout_secs);
 // exits and the shim respawns. Same function both sides => same value in one binary.
 std::string daemon_build_id();
 
-// Message bus persistence (ADR-003). The daemon calls set_bus_db_path(messages.db)
-// before the bus is first used; otherwise the bus is in-memory. requeue_bus_claims
-// returns every unacked claim to queued and reports how many.
-void set_bus_db_path(const std::string& path);
-// Pin `[mcp] messaging` regardless of config: 1 on, 0 off, -1 back to config (tests).
-void set_messaging_override(int on);
-int requeue_bus_claims();
-// Detached thread: MessageBus::sweep now, then hourly (lease requeue + 30-day prune).
-void start_bus_sweeper();
-
 // Run the stdio JSON-RPC loop, reading requests from `in` and writing one JSON
 // response object per line to `out`. Returns a process exit code (0 on clean
 // EOF). `gogol mcp` is a local stdio tool, so every tool is exposed once the

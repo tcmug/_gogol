@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #include "chunking/chunker.h"
-#include "chunking/chunker_iface.h"  // RstChunker
+#include "chunking/chunker_iface.h"  // RstChunker, MarkdownChunker, versioned_hash
 #include "config/scanner.h"
 #include "store/store.h"
 #include "storage/index_file.h"
@@ -33,10 +33,9 @@
 #include "mcp/tool_registry.h"
 #include "config/config.h"
 #include "core/refresh.h"
-#include "mcp/message_bus.h"
-#include "mcp/message_store.h"
+#include "mcp/mcp_slim.h"
 #include "mcp/unix_server.h"
-#include "mcp/mcp_server.h"  // handle_request_json, set_messaging_override
+#include "mcp/mcp_server.h"  // handle_request_json
 #include "mcp/daemon_lock.h"
 #include "core/result_formatters.h"
 #include "cli/git_identity.h"  // resolve_git_identity (git-identity resolver, used by core)
@@ -729,31 +728,92 @@ void test_scanner_nested_gitignore() {
 }
 
 
-void test_chunk_markdown_splits_on_headings() {
-    TEST(chunk_markdown_splits_on_headings);
-    // Each section needs >=5 content lines to survive the "merge tiny (<5
-    // lines) into previous" rule and stay a separate chunk.
-    std::string text =
-        "# Introduction\nSome intro text\nMore lines here\nAnd more\nFive lines\nSixth line\n"
-        "## Setup\nInstall stuff\nDo things\nMore setup\nFinal step\nSixth step\n";
+// --- MarkdownChunker (PRD 1031cc3) ---
 
-    auto chunks = chunk_markdown(text);
+static std::string md_para(int n, const char* word = "lorem") {
+    std::string out;
+    for (int i = 0; i < n; ++i) out += std::string(word) + " ipsum dolor sit amet consectetur. ";
+    return out;
+}
+
+void test_md_no_split_inside_fences() {
+    TEST(md_no_split_inside_fences);
+    std::string text =
+        "# Template\n" + md_para(6) + "\n"
+        "```bash\n"
+        "# 1. MCP Handler (e.g., handle_store_metrics)\n"
+        "#    Extract JSON building loop\n"
+        "## not a heading either\n"
+        "```\n"
+        "~~~~python\n"
+        "# python comment\n"
+        "~~~\n"            // shorter closer: does NOT close a 4-tilde fence
+        "## still inside\n"
+        "~~~~\n"
+        "## Real section\n" + md_para(6) + "\n";
+    MarkdownChunker mc;
+    auto chunks = mc.chunk(text, "x.md");
     assert(chunks.size() == 2);
-    assert(chunks[0].heading == "Introduction");
-    assert(chunks[0].line == 1);
-    assert(chunks[1].heading == "Setup");
-    assert(chunks[1].line == 7);
+    assert(chunks[0].heading == "# Template" && chunks[0].line == 1);
+    assert(chunks[0].content.find("# python comment") != std::string::npos);
+    assert(chunks[0].content.find("## still inside") != std::string::npos);
+    assert(chunks[1].heading == "## Real section");
+    for (const auto& c : chunks) assert(c.heading.find("comment") == std::string::npos);
     PASS();
 }
 
-void test_chunk_markdown_merges_tiny_sections() {
-    TEST(chunk_markdown_merges_tiny_sections);
+void test_md_merges_tiny_and_heading_only() {
+    TEST(md_merges_tiny_and_heading_only);
     std::string text =
-        "# Big section\nLine1\nLine2\nLine3\nLine4\nLine5\n"
-        "## Tiny\nOne\n";
-
-    auto chunks = chunk_markdown(text);
+        "# Title\n"
+        "One intro sentence.\n"          // tiny H1 intro -> joins the next section
+        "## Empty\n"                     // heading-only -> never alone
+        "## Body\n" + md_para(8) + "\n"
+        "## Verify\n- one bullet\n";     // tiny last section -> merges backward
+    MarkdownChunker mc;
+    auto chunks = mc.chunk(text, "x.md");
     assert(chunks.size() == 1);
+    assert(chunks[0].heading == "# Title" && chunks[0].line == 1 && chunks[0].end_line == 7);  // through "- one bullet"
+    assert(chunks[0].content.find("one bullet") != std::string::npos);
+    // YAML frontmatter joins the first section instead of standing alone.
+    std::string fm = "---\nname: x\ndescription: y\n---\n\n# Doc\n" + md_para(6) + "\n## Two\n" + md_para(6) + "\n";
+    auto fmc = mc.chunk(fm, "z.md");
+    assert(fmc.size() == 2 && fmc[0].line == 1 && fmc[0].heading == "# Doc");
+    assert(fmc[0].content.rfind("---\nname: x", 0) == 0);
+    // A file that is only small stays one chunk.
+    auto one = mc.chunk("# Hi\nshort\n", "y.md");
+    assert(one.size() == 1 && one[0].content == "# Hi\nshort");
+    PASS();
+}
+
+void test_md_splits_large_sections() {
+    TEST(md_splits_large_sections);
+    std::string text = "## Decision\n" + md_para(3) + "\n";
+    for (int k = 0; k < 6; ++k)
+        text += "### Option " + std::to_string(k) + "\n" + md_para(12, "opt") + "\n";
+    text += "## Next\n" + md_para(4) + "\n";
+    MarkdownChunker mc;
+    auto chunks = mc.chunk(text, "adr.md");
+    assert(chunks.size() >= 4);                       // split at ### instead of one big chunk
+    bool saw_option = false;
+    for (const auto& c : chunks) {
+        assert(c.content.size() <= MarkdownChunker::kWindowChars + 1);
+        if (c.heading.rfind("### Option", 0) == 0) saw_option = true;
+    }
+    assert(saw_option);
+    assert(chunks.back().heading == "## Next");
+    // A huge section with no sub-headings is windowed, never one oversized chunk.
+    std::string wall = "## Changelog\n";
+    for (int i = 0; i < 400; ++i) wall += "- change number " + std::to_string(i) + " fixed something\n";
+    auto w = mc.chunk(wall, "CHANGELOG.md");
+    assert(w.size() > 1);
+    uint32_t expect_line = 1;
+    for (const auto& c : w) {
+        assert(c.content.size() <= MarkdownChunker::kWindowChars);
+        assert(c.heading == "## Changelog");
+        assert(c.line == expect_line);                // windows are contiguous, lines exact
+        expect_line = c.end_line + 1;
+    }
     PASS();
 }
 
@@ -1052,8 +1112,7 @@ void test_tool_registry() {
     // 'calls' was deprecated in favour of 'links' (unified call|import|docref).
     // 'retrieve' was renamed to 'get'; 'delve' (symbol deep-dive) was added.
     std::vector<std::string> expected = {
-        "recall", "get", "listen", "send", "receive", "ack", "peek", "presence", "delve", "links", "metrics",
-        "remember", "forget", "status"};
+        "recall", "get", "delve", "links", "metrics", "remember", "forget", "status"};
     auto find_def = [&](const std::string& name) -> const gogol::mcp::ToolDef* {
         for (const auto& def : reg)
             if (def.name == name) return &def;
@@ -1064,7 +1123,8 @@ void test_tool_registry() {
 
     // Renamed/removed tools MUST be gone: `retrieve` was renamed to `get`, and the
     // v1 index tools were retired. Assert their ABSENCE (the rename is not additive).
-    for (const auto& gone : {"retrieve", "explore", "query", "read", "calls", "affected", "write", "rm", "move"})
+    for (const auto& gone : {"retrieve", "explore", "query", "read", "calls", "affected", "write", "rm", "move",
+                             "listen", "send", "receive", "ack", "peek", "presence"})
         assert(find_def(gone) == nullptr);
 
     for (const auto& def : reg) {
@@ -1097,12 +1157,9 @@ void test_tools_list_schema() {
     TEST(tools_list_schema);
     gogol::Json schema = gogol::mcp::tools_list_schema();
 
-    // It's a JSON array with exactly one entry per advertised registry tool: not hidden,
-    // and not a messaging tool (those need messaging=true).
+    // It's a JSON array with exactly one entry per registry tool.
     assert(schema.is_array());
-    size_t visible = 0;
-    for (const auto& d : gogol::mcp::tool_registry()) if (!d.hidden && !d.messaging) visible++;
-    assert(schema.size() == visible);
+    assert(schema.size() == gogol::mcp::tool_registry().size());
 
     for (const auto& tool : schema) {
         // Each entry has name, description, inputSchema.
@@ -1154,9 +1211,7 @@ void test_tools_list_schema() {
     };
     for (const std::string& name : {"recall", "get", "delve", "remember", "status"})
         assert(in_schema(name));
-    // The message-bus tools are not advertised by default: receive/ack/peek/presence are
-    // HIDDEN (callable, never listed) so agents can't abuse `receive` (a 5-min blocking
-    // poll); listen/send appear only with [mcp] messaging (test_messaging_tools_visibility).
+    // The message-bus tools were removed from gogol (PRD 208a68e).
     for (const std::string& hidden : {"listen", "send", "receive", "ack", "peek", "presence"})
         assert(!in_schema(hidden));
     // The rename must be reflected in the wire schema too: `retrieve` is gone.
@@ -1231,20 +1286,6 @@ void test_mcp_config_parse() {
     {
         GlobalConfig gc = load_global_config();
         assert(gc.mcp_enabled == true);
-    }
-
-    // 5) messaging defaults off; [mcp] messaging = true turns it on.
-    {
-        GlobalConfig gc = load_global_config();
-        assert(gc.messaging == false);
-    }
-    write_cfg(
-        "[mcp]\n"
-        "enabled = true\n"
-        "messaging = true\n");
-    {
-        GlobalConfig gc = load_global_config();
-        assert(gc.messaging == true);
     }
 
     // Restore HOME and clean up.
@@ -2668,6 +2709,63 @@ void test_refresh_inline_metrics_correct_attribution() {
     PASS();
 }
 
+// PRD 57ad499: a chunker version bump re-chunks the files that chunker handles (here an
+// index built before MarkdownChunker v2: file_hashes hold the bare stat-hash), and only
+// those; unchanged chunk text keeps its id, so it is not re-embedded.
+void test_refresh_rechunks_on_chunker_version() {
+    TEST(refresh_rechunks_on_chunker_version);
+    assert(versioned_hash(12345, 1) == 12345);              // v1 = legacy identity
+    assert(versioned_hash(12345, 2) != 12345);
+    assert(versioned_hash(12345, 2) != versioned_hash(12345, 3));
+    assert(MarkdownChunker().version() == 2);
+    fs::path root = make_repo("chunkver");
+    std::string dbp = repo_db(root, "cache");
+    for (auto s : {std::string("-wal"), std::string("-shm"), std::string("")}) fs::remove(fs::path(dbp+s));
+    std::ofstream(root / "a.ts") << "export function alpha() { return 1; }\n";
+    {   // a doc with a fenced `# comment` (v1 split it; v2 does not)
+        std::ofstream md(root / "guide.md");
+        md << "# Guide\n" << std::string(300, 'g') << "\n```bash\n# step one\necho hi\n```\n## Next\n"
+           << std::string(300, 'n') << "\n";
+    }
+    CountingEmbedder emb;
+    std::string idx;
+    std::map<std::string, uint64_t> v2;
+    {
+        store::Store ms(dbp, "");
+        assert(gogol::refresh_repo(ms, emb, root.string()).ok);
+        auto ib = ms.index_breakdown();
+        assert(ib.size() == 1);
+        idx = ib[0].idx;
+        v2 = ms.file_hashes(idx);
+        assert(v2.count("a.ts") && v2.count("guide.md"));
+        // The scanner's bare stat-hash is what a pre-v2 index stored for guide.md.
+        uint64_t stat = 0;
+        for (auto &[rel, h] : scan_md_files(root, {".md"}, root.string()))
+            if (rel == "guide.md") stat = h;
+        assert(stat != 0 && versioned_hash(stat, 2) == v2["guide.md"]);
+        ms.begin();
+        ms.set_file_hash(idx, "guide.md", stat);
+        ms.commit();
+    }
+    const int calls_before = emb.doc_calls;
+    {
+        store::Store ms(dbp, "");
+        auto r = gogol::refresh_repo(ms, emb, root.string());
+        assert(r.ok && r.ingested >= 1);                       // guide.md re-chunked
+        auto after = ms.file_hashes(idx);
+        assert(after["guide.md"] == v2["guide.md"]);           // now stored with v2
+        assert(after["a.ts"] == v2["a.ts"]);                   // code file untouched
+    }
+    assert(emb.doc_calls == calls_before);   // same v2 chunk text => same ids, no embeds
+    {
+        store::Store ms(dbp, "");
+        auto r = gogol::refresh_repo(ms, emb, root.string());
+        assert(r.ok && r.ingested == 0);                       // nothing left to re-chunk
+    }
+    fs::remove_all(root);
+    PASS();
+}
+
 void test_refresh_reembeds_changed_file() {
     // refresh re-embeds a changed file (delta): first refresh embeds the file; after
     // an edit, a second refresh re-embeds ONLY the changed content.
@@ -2922,263 +3020,6 @@ void test_purge_missing_sources_stat_error_skips() {
     PASS();
 }
 
-// ---- MessageBus (combadge in-RAM agent message bus) ----
-using gogol::mcp::MessageBus;
-using gogol::mcp::MessageStore;
-
-void test_bus_send_receive_roundtrip() {
-    TEST(bus_send_receive_roundtrip);
-    MessageBus bus;
-    auto s = bus.send("scotty", "bridge", "do the thing");
-    assert(s.seq == 1);
-    assert(s.queued_depth == 1);
-    auto r = bus.receive("scotty", 10, /*consume=*/true);
-    assert(!r.timed_out);
-    assert(r.messages.size() == 1);
-    assert(r.messages[0].from == "bridge");
-    assert(r.messages[0].body == "do the thing");
-    // consumed: inbox now empty
-    auto p = bus.peek("scotty");
-    assert(p.messages.empty());
-    PASS();
-}
-
-void test_bus_fifo_consume() {
-    TEST(bus_fifo_consume);
-    MessageBus bus;
-    bus.send("x", "a", "1");
-    bus.send("x", "a", "2");
-    bus.send("x", "a", "3");
-    auto r1 = bus.receive("x", 10, true);
-    auto r2 = bus.receive("x", 10, true);
-    auto r3 = bus.receive("x", 10, true);
-    assert(r1.messages[0].body == "1");
-    assert(r2.messages[0].body == "2");
-    assert(r3.messages[0].body == "3");
-    PASS();
-}
-
-void test_bus_peek_no_consume() {
-    TEST(bus_peek_no_consume);
-    MessageBus bus;
-    bus.send("x", "a", "1");
-    bus.send("x", "a", "2");
-    // consume=false receive returns a snapshot of ALL, leaving them queued
-    auto r = bus.receive("x", 10, /*consume=*/false);
-    assert(r.messages.size() == 2);
-    auto p = bus.peek("x");
-    assert(p.messages.size() == 2);  // still there
-    PASS();
-}
-
-void test_bus_cap_drops_oldest() {
-    TEST(bus_cap_drops_oldest);
-    MessageBus bus(/*inbox_cap=*/3);
-    for (int i = 1; i <= 5; i++) bus.send("x", "a", std::to_string(i));
-    auto p = bus.peek("x");
-    assert(p.messages.size() == 3);
-    assert(p.messages[0].body == "3");  // 1 and 2 dropped
-    assert(p.messages[2].body == "5");
-    PASS();
-}
-
-void test_bus_your_inbox_glare() {
-    TEST(bus_your_inbox_glare);
-    MessageBus bus;
-    // bridge has unread, then sends to scotty: your_inbox reflects bridge's own backlog
-    bus.send("bridge", "scotty", "earlier reply");
-    auto s = bus.send("scotty", "bridge", "a task");
-    assert(s.your_inbox == 1);  // bridge's own unread (glare signal)
-    PASS();
-}
-
-void test_bus_presence_delivered_live() {
-    TEST(bus_presence_delivered_live);
-    MessageBus bus;
-    auto s1 = bus.send("scotty", "bridge", "m1");
-    assert(!s1.delivered_live);  // no waiter, not marked online
-    bus.set_online("scotty", true);
-    auto s2 = bus.send("scotty", "bridge", "m2");
-    assert(s2.delivered_live);   // fresh presence marker => live
-    assert(bus.is_online("scotty"));
-    bus.set_online("scotty", false);
-    assert(!bus.is_online("scotty"));
-    PASS();
-}
-
-// MessageStore (ADR-003): the persistent queue's claim/ack/requeue lifecycle.
-void test_message_store_lifecycle() {
-    TEST(message_store_lifecycle);
-    fs::path p = fs::temp_directory_path() /
-                 ("gogol_msg_" + std::to_string(::getpid()) + ".db");
-    fs::remove(p);
-    fs::remove(p.string() + "-wal");
-    fs::remove(p.string() + "-shm");
-    int64_t s1 = 0, s2 = 0;
-    {
-        MessageStore st(p.string());
-        s1 = st.enqueue("scotty", "bridge", "one", 100);
-        s2 = st.enqueue("scotty", "bridge", "two", 101);
-        assert(s2 > s1);
-    }
-    {
-        // SC1: survives close + reopen.
-        MessageStore st(p.string());
-        assert(st.queued("scotty").size() == 2);
-
-        // SC2: claim without ack, requeue: same seq comes back.
-        auto c = st.claim_next("scotty", "sessA", 200);
-        assert(c && c->seq == s1 && c->body == "one");
-        assert(st.queued("scotty").size() == 1);
-        assert(st.requeue_other_sessions("scotty", "sessA") == 0);  // own claim kept
-        assert(st.requeue_other_sessions("scotty", "sessB") == 1);
-        auto c2 = st.claim_next("scotty", "sessB", 210);
-        assert(c2 && c2->seq == s1);
-        assert(st.requeue_all() == 1);
-        c2 = st.claim_next("scotty", "sessB", 220);
-        assert(c2 && c2->seq == s1);
-
-        // SC3: ack => never returned again.
-        assert(st.ack("scotty", {s1}, 230) == 1);
-        assert(st.ack("scotty", {s1}, 231) == 0);   // idempotent
-        assert(st.ack("kirk", {s2}, 231) == 0);     // wrong recipient can't ack
-        assert(st.requeue_all() == 0);
-
-        // SC4: empty session = consume-on-receive (delivered at once).
-        auto c3 = st.claim_next("scotty", "", 240);
-        assert(c3 && c3->seq == s2);
-        assert(!st.claim_next("scotty", "", 241));
-        assert(st.requeue_all() == 0);
-
-        // SC5: stale claim requeued; old delivered rows pruned.
-        int64_t s3 = st.enqueue("scotty", "bridge", "three", 300);
-        st.claim_next("scotty", "sessC", 300);
-        assert(st.requeue_stale(300) == 0);  // not older than cutoff
-        assert(st.requeue_stale(301) == 1);
-        assert(st.queued("scotty").size() == 1 && st.queued("scotty")[0].seq == s3);
-        assert(st.prune(235) == 1);  // s1 delivered at 230; s2 at 240 stays
-        assert(st.prune(1000) == 1);
-    }
-    {
-        // SC6: seq never reused after prune + reopen.
-        MessageStore st(p.string());
-        int64_t s4 = st.enqueue("scotty", "bridge", "four", 400);
-        assert(s4 > s2);
-    }
-    fs::remove(p);
-    fs::remove(p.string() + "-wal");
-    fs::remove(p.string() + "-shm");
-    PASS();
-}
-
-// T2: the bus is backed by the store, so a queued message survives a new bus instance
-// (daemon restart) and seq keeps increasing.
-void test_bus_survives_restart() {
-    TEST(bus_survives_restart);
-    fs::path p = fs::temp_directory_path() /
-                 ("gogol_bus_" + std::to_string(::getpid()) + ".db");
-    for (auto suf : {"", "-wal", "-shm"}) fs::remove(p.string() + suf);
-    int64_t first = 0;
-    {
-        MessageBus bus(p.string());
-        first = bus.send("scotty", "kirk", "before restart").seq;
-    }
-    {
-        MessageBus bus(p.string());
-        assert(bus.stats().queued == 1);
-        auto r = bus.receive("scotty", 10, true);
-        assert(!r.timed_out && r.messages.size() == 1);
-        assert(r.messages[0].seq == first && r.messages[0].body == "before restart");
-        assert(bus.send("scotty", "kirk", "after").seq > first);
-    }
-    for (auto suf : {"", "-wal", "-shm"}) fs::remove(p.string() + suf);
-    PASS();
-}
-
-// T3: session receive claims; a new session requeues the old one's claims; ack ends it.
-void test_bus_session_ack() {
-    TEST(bus_session_ack);
-    MessageBus bus;
-    int64_t s1 = bus.send("scotty", "kirk", "m1").seq;
-    auto r = bus.receive("scotty", 10, true, 300000, "sessA");
-    assert(r.messages.size() == 1 && r.messages[0].seq == s1);
-    // sessA never acked; same session sees nothing more.
-    assert(bus.receive("scotty", 10, true, 300000, "sessA").timed_out);
-    // A new listen session for scotty requeues sessA's claim: same seq again.
-    r = bus.receive("scotty", 10, true, 300000, "sessB");
-    assert(r.messages.size() == 1 && r.messages[0].seq == s1);
-    assert(bus.ack("scotty", {s1}) == 1);
-    // Acked: a further new session gets nothing; neither does a restart requeue.
-    assert(bus.requeue_all_claims() == 0);
-    assert(bus.receive("scotty", 10, true, 300000, "sessC").timed_out);
-    // Unacked claim comes back after a daemon-start requeue.
-    int64_t s2 = bus.send("scotty", "kirk", "m2").seq;
-    bus.receive("scotty", 10, true, 300000, "sessC");
-    assert(bus.requeue_all_claims() == 1);
-    r = bus.receive("scotty", 10, true, 300000, "sessC");
-    assert(r.messages.size() == 1 && r.messages[0].seq == s2);
-    PASS();
-}
-
-// A receive parked by an older session (client gone after /reload) must not claim a
-// message meant for the new session; the new session's parked receive gets it.
-void test_bus_stale_session_waiter() {
-    TEST(bus_stale_session_waiter);
-    MessageBus bus;
-    std::atomic<bool> old_timed_out{false};
-    std::thread old_rx([&] {
-        auto r = bus.receive("scotty", 3000, true, 300000, "old");
-        old_timed_out = r.timed_out && r.messages.empty();
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    std::string got;
-    std::thread new_rx([&] {
-        auto r = bus.receive("scotty", 3000, true, 300000, "new");
-        if (r.messages.size() == 1) got = r.messages[0].body;
-    });
-    old_rx.join();  // released as soon as "new" starts, without claiming anything
-    assert(old_timed_out.load());
-    bus.send("scotty", "kirk", "for new");
-    new_rx.join();
-    assert(got == "for new");
-    PASS();
-}
-
-// T4: sweep requeues claims past the 1h lease and prunes delivered rows past 30 days.
-void test_bus_sweep() {
-    TEST(bus_sweep);
-    MessageBus bus;
-    long t0 = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-    int64_t s1 = bus.send("scotty", "kirk", "claimed").seq;
-    bus.send("scotty", "kirk", "consumed");
-    bus.receive("scotty", 10, true, 300000, "sessA");  // claims s1
-    bus.receive("scotty", 10, true);                   // consumes s2 (delivered)
-    auto r = bus.sweep(t0 + 10);
-    assert(r.requeued == 0 && r.pruned == 0);           // within lease and retention
-    r = bus.sweep(t0 + MessageBus::kClaimLease + 10);
-    assert(r.requeued == 1 && r.pruned == 0);
-    auto got = bus.receive("scotty", 10, true, 300000, "sessA");
-    assert(got.messages.size() == 1 && got.messages[0].seq == s1);
-    r = bus.sweep(t0 + MessageBus::kDeliveredKeep + 10);
-    assert(r.pruned == 1);                              // s2; s1 is claimed, not delivered
-    PASS();
-}
-
-void test_bus_receive_timeout() {
-    TEST(bus_receive_timeout);
-    MessageBus bus;
-    auto t0 = std::chrono::steady_clock::now();
-    auto r = bus.receive("empty", 50, true);  // 50ms, nothing arrives
-    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count();
-    assert(r.timed_out);
-    assert(r.messages.empty());
-    assert(dt >= 40);  // actually blocked ~50ms (loose lower bound)
-    PASS();
-}
-
 void test_display_content() {
     TEST(display_content);
     const std::string SEP = "\xE2\x90\x9E";  // ␞
@@ -3193,52 +3034,6 @@ void test_display_content() {
     // empty content field between separators -> empty
     std::string emptymid = "ctx" + SEP + SEP + "kw";
     assert(gogol::display_content(emptymid).empty());
-    PASS();
-}
-
-void test_bus_blocking_wake_across_threads() {
-    TEST(bus_blocking_wake_across_threads);
-    MessageBus bus;
-    std::atomic<bool> got{false};
-    std::string body;
-    // Receiver parks on an empty inbox; a sender on another thread must wake it.
-    std::thread rx([&] {
-        auto r = bus.receive("w", 2000, /*consume=*/true);
-        if (!r.timed_out && r.messages.size() == 1) {
-            body = r.messages[0].body;
-            got = true;
-        }
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // ensure rx is parked
-    bus.send("w", "s", "woke you");
-    rx.join();
-    assert(got.load());
-    assert(body == "woke you");
-    PASS();
-}
-
-void test_bus_stats() {
-    TEST(bus_stats);
-    MessageBus bus;
-    bus.set_online("kirk", true);
-    bus.send("scotty", "kirk", "m1");
-    bus.send("scotty", "kirk", "m2");
-    bus.receive("scotty", 10, true);  // scotty consumes one
-    auto s = bus.stats();
-    assert(s.agents == 2);        // kirk + scotty
-    assert(s.online == 1);        // kirk
-    assert(s.total_sent == 2);
-    assert(s.queued == 1);        // one m left in scotty's inbox
-    // rows sorted by name: kirk, scotty
-    assert(s.rows.size() == 2);
-    assert(s.rows[0].name == "kirk");
-    assert(s.rows[0].online);
-    assert(s.rows[0].sent == 2);
-    assert(s.rows[0].received == 0);
-    assert(s.rows[1].name == "scotty");
-    assert(!s.rows[1].online);
-    assert(s.rows[1].received == 1);
-    assert(s.rows[1].inbox_depth == 1);
     PASS();
 }
 
@@ -3324,126 +3119,101 @@ void test_unix_socket_server() {
 }
 
 
-// --- Messaging over MCP (PRD 984061b) ---
+// --- Slim MCP replies (PRD 792a417) ---
 
-// One JSON-RPC request through the real transport entry point; returns the parsed reply.
-static gogol::Json mcp_rpc(const std::string& method, const gogol::Json& params) {
-    gogol::Json req = gogol::Json::object();
-    req["jsonrpc"] = "2.0";
-    req["id"] = 1;
-    req["method"] = method;
-    req["params"] = params;
-    auto raw = gogol::mcp::handle_request_json(req.dump());
-    assert(raw.has_value());
-    gogol::Json parsed;
-    std::string err;
-    assert(gogol::json_parse(*raw, parsed, &err));
-    return parsed;
+static gogol::Json recall_hit(const std::string& id, double score, double cosine, const std::string& src,
+                              const std::string& sym = "") {
+    gogol::Json h = gogol::Json::object();
+    h["id"] = id; h["score"] = score;
+    if (cosine > 0) h["cosine"] = cosine;
+    h["index"] = "/r/web"; h["index_id"] = "fe7e0fa59a4abcaca69a0012c19af4c139e266c0";
+    h["source"] = src; h["type"] = "code"; h["via_edge"] = false; h["line"] = 3;
+    if (!sym.empty()) { h["symbol"] = sym; h["snippet"] = sym + ". body of " + sym; }
+    else h["snippet"] = "note text";
+    h["metric"] = gogol::Json::object({{"fn", sym}, {"fn_complexity", 2}});
+    return h;
 }
 
-static std::set<std::string> listed_tools() {
-    gogol::Json r = mcp_rpc("tools/list", gogol::Json::object());
-    std::set<std::string> names;
-    for (const auto& t : r["result"]["tools"]) names.insert(t["name"].get<std::string>());
-    return names;
-}
-
-static gogol::Json call_tool(const std::string& name, gogol::Json args) {
-    gogol::Json p = gogol::Json::object();
-    p["name"] = name;
-    p["arguments"] = std::move(args);
-    return mcp_rpc("tools/call", p);
-}
-
-void test_messaging_tools_visibility() {
-    TEST(messaging_tools_visibility);
-    gogol::mcp::set_messaging_override(0);
-    auto off = listed_tools();
-    assert(!off.count("listen") && !off.count("send"));
-    gogol::mcp::set_messaging_override(1);
-    auto on = listed_tools();
-    assert(on.count("listen") && on.count("send"));
-    for (const char* hidden : {"receive", "ack", "peek", "presence"}) assert(!on.count(hidden));
-    assert(on.count("recall"));  // the rest of the catalog is unchanged
-    gogol::mcp::set_messaging_override(-1);
+void test_slim_recall_filter() {
+    TEST(slim_recall_filter);
+    using gogol::Json;
+    Json r = Json::array();
+    r.push_back(recall_hit("both", 0.80, 0.60, "/r/web/a.ts", "a"));      // both arms
+    r.push_back(recall_hit("sem_ok", 0.36, 0.60, "/r/web/b.ts", "b"));    // cosine 0.60 >= 0.55
+    r.push_back(recall_hit("sem_lo", 0.30, 0.50, "/r/web/c.ts", "c"));    // cosine 0.50 < 0.55
+    r.push_back(recall_hit("kw_top", 0.40, 0, "/r/web/d.ts", "d"));       // best keyword-only
+    r.push_back(recall_hit("kw_mid", 0.21, 0, "/r/web/e.ts", "e"));       // >= 0.5 * 0.40
+    r.push_back(recall_hit("kw_low", 0.10, 0, "/r/web/f.ts", "f"));       // < 0.5 * 0.40
+    Json kept = gogol::mcp::filter_recall_hits(r);
+    std::vector<std::string> ids;
+    for (const auto& h : kept) ids.push_back(h["id"]);
+    assert((ids == std::vector<std::string>{"both", "sem_ok", "kw_top", "kw_mid"}));
+    // Keyword-only hits are capped at kRecallKwMaxHits.
+    Json many = Json::array();
+    for (int i = 0; i < 9; ++i) many.push_back(recall_hit("k" + std::to_string(i), 0.40 - 0.01 * i, 0, "/r/web/x"));
+    assert(static_cast<int>(gogol::mcp::filter_recall_hits(many).size()) == gogol::mcp::kRecallKwMaxHits);
+    // SC3: never empty — all-irrelevant input keeps the top-ranked hit.
+    Json weak = Json::array({recall_hit("w1", 0.20, 0.40, "/r/web/w"), recall_hit("w2", 0.18, 0.30, "/r/web/w")});
+    Json one = gogol::mcp::filter_recall_hits(weak);
+    assert(one.size() == 1 && one[0]["id"] == "w1");
+    assert(gogol::mcp::filter_recall_hits(Json::array()).empty());
     PASS();
 }
 
-void test_messaging_listen_and_send_as_me() {
-    TEST(messaging_listen_and_send_as_me);
-    gogol::mcp::set_messaging_override(1);
-    gogol::Json l = gogol::Json::object();
-    l["name"] = "mtest-bridge";
-    gogol::Json lr = call_tool("listen", l);
-    gogol::Json lres;
-    std::string err;
-    assert(gogol::json_parse(lr["result"]["content"][0]["text"].get<std::string>(), lres, &err));
-    assert(lres["me"].get<std::string>() == "mtest-bridge");
-
-    // send with `me` signs as `me`, even if the model also put something in `from`.
-    gogol::Json s = gogol::Json::object();
-    s["to"] = "mtest-scotty";
-    s["body"] = "hello";
-    s["me"] = "mtest-bridge";
-    s["from"] = "someone-else";
-    gogol::Json sr = call_tool("send", s);
-    assert(!sr["result"]["isError"].get<bool>());
-    gogol::Json p = gogol::Json::object();
-    p["me"] = "mtest-scotty";
-    gogol::Json pr = call_tool("peek", p);
-    gogol::Json pres;
-    assert(gogol::json_parse(pr["result"]["content"][0]["text"].get<std::string>(), pres, &err));
-    assert(pres["messages"].size() >= 1);
-    assert(pres["messages"][0]["from"].get<std::string>() == "mtest-bridge");
-    gogol::mcp::set_messaging_override(-1);
+void test_slim_recall_shape() {
+    TEST(slim_recall_shape);
+    using gogol::Json;
+    Json full = Json::object();
+    full["count"] = 2; full["max_cosine"] = 0.6000000238418579; full["low_confidence"] = true;
+    Json hits = Json::array({recall_hit("a1", 0.6123456789, 0.6123456789, "/r/web/src/a.ts", "load"),
+                             recall_hit("a2", 0.5987654321, 0.5987654321, "/r/web/src/b.ts", "save")});
+    full["results"] = hits;
+    Json s = gogol::mcp::slim_recall(full);
+    assert(s["repo"] == "/r/web" && s["low_confidence"] == true);
+    assert(!s.contains("count") && !s.contains("max_cosine"));
+    const Json& h = s["results"][0];
+    assert(h["path"] == "src/a.ts" && h["line"] == 3 && h["symbol"] == "load" && h["id"] == "a1");
+    assert(h["snippet"] == "body of load");                  // symbol prefix stripped
+    assert(h["score"] == 0.61);                              // 2 decimals
+    for (const char* gone : {"index", "index_id", "cosine", "source", "metric", "via_edge"})
+        assert(!h.contains(gone));
+    // SC2: no 40-hex SHA, no absolute path, no long float in the serialized reply.
+    std::string text = s["results"].dump();
+    assert(text.find("fe7e0fa59a4a") == std::string::npos);
+    assert(text.find("/r/web/") == std::string::npos);
+    assert(text.find("6123456") == std::string::npos);
+    // Mixed repos: no shared repo, full paths kept.
+    Json mixed = full;
+    mixed["results"][1]["index"] = "/r/api"; mixed["results"][1]["source"] = "/r/api/x.ts";
+    Json m = gogol::mcp::slim_recall(mixed);
+    assert(!m.contains("repo") && m["results"][1]["path"] == "/r/api/x.ts");
     PASS();
 }
 
-
-// T3: a result for a caller passing `me` carries one hint block per change in its inbox.
-void test_messaging_unread_hint() {
-    TEST(messaging_unread_hint);
-    gogol::mcp::set_messaging_override(1);
-    auto blocks = [](const gogol::Json& r) { return r["result"]["content"].size(); };
-    auto send = [](const std::string& from, const std::string& body) {
-        gogol::Json s = gogol::Json::object();
-        s["to"] = "mtest-hint";
-        s["body"] = body;
-        s["me"] = from;
-        call_tool("send", s);
+void test_slim_graph_and_metrics() {
+    TEST(slim_graph_and_metrics);
+    using gogol::Json;
+    auto edge = [](const char* k, const char* f, const char* t) {
+        return Json::object({{"kind", k}, {"from", f}, {"to", t}, {"index", "fe7e0fa59a4abcaca69a"}});
     };
-    gogol::Json me = gogol::Json::object();
-    me["me"] = "mtest-hint";
-    // status reads gogol_home()/cache.db when present: isolate it from the real store.
-    const char* old_gh = getenv("GOGOL_HOME");
-    std::string saved_gh = old_gh ? old_gh : "";
-    fs::path gh = fs::temp_directory_path() / ("gogol_hint_" + std::to_string(::getpid()));
-    fs::create_directories(gh);
-    setenv("GOGOL_HOME", gh.c_str(), 1);
-
-    // No messages yet: plain result. (status works without a store.)
-    assert(blocks(call_tool("status", me)) == 1);
-    send("mtest-a", "one");
-    send("mtest-b", "two");
-    gogol::Json r = call_tool("status", me);
-    assert(blocks(r) == 2);
-    std::string hint = r["result"]["content"][1]["text"].get<std::string>();
-    assert(hint.find("2 unread messages for mtest-hint") != std::string::npos);
-    assert(hint.find("mtest-a") != std::string::npos && hint.find("mtest-b") != std::string::npos);
-    // Unchanged inbox: no repeat.
-    assert(blocks(call_tool("status", me)) == 1);
-    // A new message re-arms it.
-    send("mtest-a", "three");
-    assert(blocks(call_tool("status", me)) == 2);
-    // No `me`: never a hint. Messaging off: never a hint.
-    send("mtest-a", "four");
-    assert(blocks(call_tool("status", gogol::Json::object())) == 1);
-    gogol::mcp::set_messaging_override(0);
-    assert(blocks(call_tool("status", me)) == 1);
-    gogol::mcp::set_messaging_override(-1);
-    if (saved_gh.empty()) unsetenv("GOGOL_HOME"); else setenv("GOGOL_HOME", saved_gh.c_str(), 1);
-    std::error_code ec;
-    fs::remove_all(gh, ec);
+    Json links = Json::object({{"node", "x"}, {"direction", "both"}, {"count", 2},
+                               {"links", Json::array({edge("call", "a", "x"), edge("call", "x", "b")})}});
+    Json sl = gogol::mcp::slim_links(links, "call");
+    assert(sl.size() == 1 && sl["links"].size() == 2);
+    assert(sl["links"][0] == Json::object({{"from", "a"}, {"to", "x"}}));   // kind filtered out, no SHA
+    assert(gogol::mcp::slim_links(links, "")["links"][0].contains("kind"));
+    Json delve = Json::object({{"symbol", "x"}, {"definitions", Json::array()},
+                               {"callers", Json::array({edge("call", "a", "x"), edge("call", "a", "x")})},
+                               {"callees", Json::array({edge("call", "x", "b")})}, {"imports", Json::array()}});
+    Json sd = gogol::mcp::slim_delve(delve);
+    assert(sd["callers"] == Json::array({"a"}));   // deduped names, the asked side dropped
+    assert(sd["callees"] == Json::array({"b"}));
+    assert(!sd.contains("symbol") && !sd.contains("imports"));
+    Json met = Json::object({{"count", 1}, {"functions", Json::array({Json::object({{"file", "a.cpp"}, {"name", "f"},
+        {"line", 3}, {"complexity", 9}, {"lines", 40}, {"params", 0}, {"returns", 1}, {"max_depth", 2}})})}});
+    Json sm = gogol::mcp::slim_metrics(met);
+    assert(!sm.contains("count"));
+    assert(sm["functions"][0] == Json::object({{"name", "f"}, {"file", "a.cpp"}, {"line", 3}, {"complexity", 9}, {"lines", 40}}));
     PASS();
 }
 
@@ -3486,8 +3256,9 @@ int main() {    printf("Running gogol tests...\n\n");
     test_scanner_nested_gitignore();
 
     printf("\n[Chunker]\n");
-    test_chunk_markdown_splits_on_headings();
-    test_chunk_markdown_merges_tiny_sections();
+    test_md_no_split_inside_fences();
+    test_md_merges_tiny_and_heading_only();
+    test_md_splits_large_sections();
     test_chunk_window_basic();
     test_rst_chunker_splits_on_title_underline();
     test_rst_chunker_underline_char_variants();
@@ -3531,9 +3302,9 @@ int main() {    printf("Running gogol tests...\n\n");
     printf("\n[MCP tool registry]\n");
     test_tool_registry();
     test_tools_list_schema();
-    test_messaging_tools_visibility();
-    test_messaging_listen_and_send_as_me();
-    test_messaging_unread_hint();
+    test_slim_recall_filter();
+    test_slim_recall_shape();
+    test_slim_graph_and_metrics();
 
     printf("\n[MCP config gating]\n");
     test_mcp_config_parse();
@@ -3577,26 +3348,13 @@ int main() {    printf("Running gogol tests...\n\n");
     test_refresh_import_edge_src_is_file();
     test_refresh_inline_metrics_correct_attribution();
     test_refresh_reembeds_changed_file();
+    test_refresh_rechunks_on_chunker_version();
     test_refresh_skips_unchanged_files();
     test_refresh_budget_stops_and_resumes();
     test_refresh_gc_deleted_files();
     test_purge_missing_sources_stat_error_skips();
 
-    test_bus_send_receive_roundtrip();
-    test_bus_fifo_consume();
-    test_bus_peek_no_consume();
-    test_bus_cap_drops_oldest();
-    test_bus_your_inbox_glare();
-    test_bus_presence_delivered_live();
-    test_bus_stats();
     test_display_content();
-    test_message_store_lifecycle();
-    test_bus_survives_restart();
-    test_bus_session_ack();
-    test_bus_sweep();
-    test_bus_stale_session_waiter();
-    test_bus_receive_timeout();
-    test_bus_blocking_wake_across_threads();
     test_daemon_lock();
     test_unix_socket_server();
 

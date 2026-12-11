@@ -10,9 +10,6 @@ struct Chunk {
     std::string content; // chunk text for embedding
 };
 
-// Markdown: split by h1/h2 headings, merge tiny sections
-std::vector<Chunk> chunk_markdown(const std::string &text);
-
 // Generic: fixed character window with overlap
 std::vector<Chunk> chunk_window(const std::string &text, int window = 2000,
                                 int overlap = 200);

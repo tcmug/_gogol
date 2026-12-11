@@ -52,7 +52,6 @@ std::string cache_db_path() { return gogol_home() + "/cache.db"; }
 // rebuild never destroys notes. Gets only narrow ops (add-one, forget-one-by-id);
 // no bulk/rebuild surface ever touches it. Routes through gogol_home().
 std::string notes_db_path() { return gogol_home() + "/notes.db"; }
-std::string messages_db_path() { return gogol_home() + "/messages.db"; }
 
 std::string model_path() {
   // GOGOL_MODEL override (test an alt model without repointing the symlink),
@@ -104,8 +103,6 @@ GlobalConfig load_global_config() {
         gc.socket_enabled = (value == "true" || value == "1" || value == "yes" || value == "on");
       else if (key == "socket_path") gc.socket_path = expand_tilde(value);
       else if (key == "idle_timeout_secs") gc.idle_timeout_secs = std::atoi(value.c_str());
-      else if (key == "messaging")
-        gc.messaging = (value == "true" || value == "1" || value == "yes" || value == "on");
       continue;
     }
 

@@ -22,7 +22,10 @@ gogol/
 │   │   └── file_adapter.cpp/h # Disk scan + chunk + enrich (the only backend)
 │   ├── chunking/
 │   │   ├── chunker.cpp/h      # Window fallback chunker
-│   │   ├── chunker_iface.cpp/h# IChunker interface + registry + default_index_extensions
+│   │   ├── chunker_iface.cpp/h# IChunker interface + registry + default_index_extensions;
+│   │   │                      #   MarkdownChunker (.md/.mdx): #/## sections, fence-aware,
+│   │   │                      #   frontmatter joins section 1, <160 chars merge forward,
+│   │   │                      #   >2400 split at ###/####, hard cap 4000-char windows
 │   │   └── ts_chunker.cpp/h   # Tree-sitter AST chunker (chunks, calls, imports, metrics)
 │   ├── store/
 │   │   ├── store.cpp/h        # Unified SQLite store (cache.db + notes.db)
@@ -36,16 +39,16 @@ gogol/
 │   ├── mcp/
 │   │   ├── mcp_server.cpp/h   # JSON-RPC 2.0 dispatch (stdio `gogol mcp`); tool handlers
 │   │   ├── http_server.cpp    # `gogol serve`: POST /mcp + GET / live status dashboard
-│   │   ├── message_bus.cpp/h  # agent message bus (send/receive/ack/peek/presence/listen)
-│   │   ├── message_store.cpp/h# messages.db queue behind the bus (ADR-003)
 │   │   ├── tool_registry.cpp/h# Tool catalog + schema (single source of truth)
 │   │   └── json.h             # Minimal JSON value/serializer
 │   └── config/
 │       ├── config.cpp/h       # INI parser (~/.gogol/config)
 │       ├── scanner.cpp/h      # Recursive file discovery + git_index_name + repo_tag
 │       └── debug.h            # Debug logging macros
+├── plugin/                  # Agent Plugins 1.0 package (Vibe et al.): mcp.json -> gogol mcp,
+│                            #   skills/, ai.mistral.vibe/ hooks (scope, `me`, delivery). See plugin/README.md
 ├── tests/
-│   ├── test_all.cpp           # Unit tests (93 tests, no llama.cpp dependency)
+│   ├── test_all.cpp           # Unit tests (92 tests, no llama.cpp dependency)
 │   └── test_ts_chunker.cpp    # Tree-sitter chunker tests (12 tests)
 └── vendor/
     ├── llama.cpp/             # Git submodule (embeddings)
@@ -132,39 +135,6 @@ still mandatory. The backup is a recovery mechanism, not a development workflow.
   (`gogol mcp`) remains the default transport.
 - Git identity: `idx = root commit SHA` (worktree/clone/move-stable). Worktrees share an index.
 
-### Agent message bus (`gogol serve`)
-gogol serve doubles as a broker for agent-to-agent messaging between coding-agent
-sessions (host or container) over the unix socket or HTTP. See `src/mcp/message_bus.{h,cpp}`.
-- **Persistent, at-least-once (ADR-003).** Queues live in `gogol_home()/messages.db`
-  (`MessageStore`), opened only by the daemon under its flock. Condvars, presence and
-  counters stay in RAM. Durable content still belongs in a gogol note the message points at.
-- **Tools** (same registry/dispatch recipe as every other tool). Hidden from tools/list:
-  `receive(me, timeout_ms?,
-  consume?, session?)` (long-poll on a per-name condvar; serve is thread-per-connection),
-  `ack(me, seq)`, `peek(me)`, `presence(name, online?)`. Listed only with `[mcp] messaging
-  = true`: `listen(name)` and `send(to, body, me?, from?, with_context?, ref?, context_limit?)`.
-- **Messaging over MCP** (`[mcp] messaging = true`, default off): for MCP-only harnesses
-  (Vibe). Identity is an explicit handle, not connection state (MCP 2026-07-28 removed
-  sessions, SEP-2567): `listen(name)` returns `me`; the caller (usually a client hook)
-  passes `me` on later calls. `send` signs with `me` over `from`. Any tools/call carrying
-  `me` gets an extra text block "📟 N unread messages for <me> (from: …)" when its inbox
-  has queued messages, once per change (`MessageBus::unread_hint`). Delivery stays a
-  client concern (receive with `session`, ack); the hint only says mail is waiting.
-  No auth: any caller can pass any `me`; fine on one trusted host only.
-- **Delivery**: `receive` without `session` consumes on receive. With `session` it claims
-  the row (redelivered until `ack`) and first requeues claims of the name's other
-  sessions. Daemon start requeues all claims; an hourly sweep requeues claims older than
-  1h and prunes delivered rows older than 30 days. Per-inbox cap 1000 queued (drop
-  oldest). seq is a persistent AUTOINCREMENT, never reused; clients dedupe by it.
-- **Semantic context on send**: `send(with_context=true, ref=<root-sha>)` reuses the recall
-  path (`handle_store_query`) to attach top-k hits to the message, so the recipient arrives
-  pre-loaded and skips its own search turns. `ref` is a portable identity (no shared fs).
-- **Observability**: `status` emits a `bus` section (agents, online, total_sent, queued,
-  per-agent sent/received/inbox_depth/last_seen); the `GET /` dashboard renders it live
-  (3s poll) in an Agents panel.
-- **Auth/encryption**: none yet — deferred until the broker is exposed beyond a trusted
-  host. Clients are thin: they call the bus tools over the socket or POST /mcp.
-
 ### Config (`~/.gogol/config`) — bare minimum
 Fully optional. Everything auto-detects; a config only *overrides*. The whole file:
 ```ini
@@ -173,7 +143,6 @@ model = ~/.gogol/models/<model>.gguf   # optional: else GOGOL_MODEL env, else ~/
 # query_prefix / document_prefix        # optional OVERRIDE; omit to auto-select from model arch
 [mcp]
 enabled = true                         # start `gogol mcp` (default: off)
-messaging = false                      # agent messaging over MCP: listen/send + unread hint
 http_host = 127.0.0.1                   # HTTP bind for `gogol serve` (0.0.0.0 to expose; NO AUTH)
 http_port = 7777                        # HTTP port for `gogol serve` (0 disables)
 ```
@@ -217,11 +186,18 @@ stores were migrated — `docs/MIGRATIONS.md` is now a historical record.
   cosine scores cluster (observed avg top-10 spread ~0.077). Weights are tunable
   constants (`W_SEM`/`W_KW`) in `query_hybrid`.
 - Call-graph expansion adds structurally-related code (marked `via_edge: true`)
+- **MCP replies are slimmed for the model** (`src/mcp/mcp_slim.{h,cpp}`, PRD 792a417): each
+  reply carries the answer and only its evidence. recall: repo once, relative paths, scores
+  to 2 dp, no index_id/absolute source/cosine/metric/defaults; weak hits dropped (semantic
+  cosine < 0.55, keyword-only < 50% of the best keyword-only hit, max 5 keyword-only; never
+  empty). delve/links/metrics: no per-edge repo SHA, no echoed inputs. `full: true` returns
+  the old shapes (the HTTP dashboard uses it). The CLI is not slimmed. Measured on real
+  replies: ~50% fewer tokens.
 
 ## Testing
 
 ```bash
-./build/gogol-tests        # 93 unit tests
+./build/gogol-tests        # 92 unit tests
 ./build/gogol-ts-tests     # 12 tree-sitter tests
 
 # Integration (with model)
@@ -239,9 +215,8 @@ gogol remember "Note about auth flow"
 gogol forget <id>
 gogol remember "Revised note" --consolidate <id>
 
-# message broker (gogol serve). Isolate with a throwaway GOGOL_HOME; never near prod.
-gogol serve --host 127.0.0.1 --port 7777        # broker + live dashboard at http://127.0.0.1:7777/
-# message tools over POST /mcp: send / receive / peek / presence (see the bus section above)
+# HTTP transport + live dashboard. Isolate with a throwaway GOGOL_HOME; never near prod.
+gogol serve --host 127.0.0.1 --port 7777        # dashboard at http://127.0.0.1:7777/
 ```
 
 ## Common issues

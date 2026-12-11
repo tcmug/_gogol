@@ -8,3 +8,7 @@ models/
 .kiro/hooks/
 .vscode/
 RESUME
+
+# Python caches (plugin/ hooks and tests)
+__pycache__/
+*.pyc

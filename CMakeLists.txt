@@ -37,8 +37,7 @@ add_executable(gogol
     src/mcp/unix_server.cpp
     src/mcp/stdio_shim.cpp
     src/mcp/daemon_lock.cpp
-    src/mcp/message_bus.cpp
-    src/mcp/message_store.cpp
+    src/mcp/mcp_slim.cpp
     src/adapters/file_adapter.cpp
     src/chunking/chunker.cpp
     src/chunking/chunker_iface.cpp
@@ -167,8 +166,7 @@ add_executable(gogol-tests
     src/chunking/chunker.cpp
     src/mcp/tool_registry.cpp
     src/mcp/mcp_server.cpp
-    src/mcp/message_bus.cpp
-    src/mcp/message_store.cpp
+    src/mcp/mcp_slim.cpp
     src/mcp/http_server.cpp
     src/mcp/framing.cpp
     src/mcp/unix_server.cpp
